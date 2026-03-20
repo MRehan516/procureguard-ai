@@ -36,9 +36,47 @@ supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 # Valid USD currency identifiers
 VALID_USD_CURRENCIES = ["USD", "US Dollar", "$", "US Dollars", "U.S. Dollar"]
 
+
+def deterministic_safety_check(extracted_data: dict, contract_data: dict) -> tuple[bool, str | None]:
+    """
+    Deterministic safety gate that does NOT rely on LLM self-reported confidence.
+    Compares extracted invoice data against the database contract using hard math.
+
+    Args:
+        extracted_data: {"vendor_name": str, "amount": float, "currency": str}
+        contract_data: {"vendor_name": str, "max_allowed_amount": float}
+
+    Returns:
+        (is_safe: bool, failure_reason: str | None)
+        - (True, None) if all checks pass
+        - (False, reason) if any check fails
+    """
+    extracted_vendor = extracted_data.get("vendor_name", "").strip().lower()
+    extracted_amount = float(extracted_data.get("amount", 0.0))
+    extracted_currency = extracted_data.get("currency", "Unknown")
+
+    contract_vendor = contract_data.get("vendor_name", "").strip().lower()
+    contract_limit = float(contract_data.get("max_allowed_amount", 0.0))
+
+    # Check 1: Currency must be valid USD
+    if extracted_currency not in VALID_USD_CURRENCIES:
+        return (False, f"Currency Mismatch. Invoice is in '{extracted_currency}', but contracts are in USD.")
+
+    # Check 2: Amount must not exceed contract limit
+    if extracted_amount > contract_limit:
+        return (False, f"Amount Exceeds Limit. Invoice (${extracted_amount:.2f}) > Contract (${contract_limit:.2f}).")
+
+    # Check 3: Vendor name must match exactly (case-insensitive)
+    if extracted_vendor != contract_vendor:
+        return (False, f"Vendor Mismatch. Extracted '{extracted_data.get('vendor_name')}' ≠ Contract '{contract_data.get('vendor_name')}'.")
+
+    return (True, None)
+
+
 @app.get("/")
 def health_check():
     return {"status": "Active", "agent": "ProcureGuard API is running."}
+
 
 @app.get("/api/analytics")
 def get_analytics():
@@ -49,6 +87,7 @@ def get_analytics():
     except Exception as e:
         print(f"[Error] Analytics fetch failed: {str(e)}")
         return {"status": "error", "message": str(e), "data": []}
+
 
 @app.post("/api/audit-invoice")
 async def audit_invoice(file: UploadFile = File(...)):
@@ -61,26 +100,22 @@ async def audit_invoice(file: UploadFile = File(...)):
         # 1. Read file bytes
         file_bytes = await file.read()
 
-        # 2. Strict JSON Instructions with Confidence & Currency
+        # 2. Strict JSON Instructions (no confidence score - we use deterministic checks)
         prompt = """
         You are an expert financial auditor. Analyze this document and extract invoice details.
 
         You MUST return ONLY a valid JSON object. Do not include any markdown formatting, backticks, or conversational text.
 
         Required fields:
-        - vendor_name: The company or entity issuing the invoice
+        - vendor_name: The company or entity issuing the invoice (exact name as shown)
         - total_amount: The total amount due (numeric value only, no currency symbols)
         - currency: The currency of the invoice (e.g., "USD", "EUR", "GBP", "CAD")
-        - confidence_score: Your confidence in the extraction accuracy (0-100). Lower this score if:
-          * The image is blurry, rotated, or partially obscured
-          * Text is hard to read or ambiguous
-          * The document format is unusual or unclear
 
         If the document is not an invoice, return:
-        {"vendor_name": "Unknown", "total_amount": 0.0, "currency": "Unknown", "confidence_score": 0}
+        {"vendor_name": "Unknown", "total_amount": 0.0, "currency": "Unknown"}
 
         Example Output:
-        {"vendor_name": "Acme Corp", "total_amount": 500.00, "currency": "USD", "confidence_score": 95}
+        {"vendor_name": "Acme Corp", "total_amount": 500.00, "currency": "USD"}
         """
 
         # 3. Send to Gemini 2.5 Flash
@@ -107,9 +142,8 @@ async def audit_invoice(file: UploadFile = File(...)):
         vendor_name = ai_data.get("vendor_name", "Unknown")
         extracted_amount = float(ai_data.get("total_amount", 0.0))
         currency = ai_data.get("currency", "Unknown")
-        confidence_score = int(ai_data.get("confidence_score", 0))
 
-        print(f"[Agent] Extracted: {vendor_name} - {currency} {extracted_amount} (Confidence: {confidence_score}%)")
+        print(f"[Agent] Extracted: {vendor_name} - {currency} {extracted_amount}")
 
         # Edge Case: Not an invoice
         if vendor_name == "Unknown":
@@ -126,54 +160,11 @@ async def audit_invoice(file: UploadFile = File(...)):
                 "vendor": "Unknown",
                 "extracted_amount": 0.0,
                 "currency": currency,
-                "confidence_score": confidence_score,
                 "contract_limit": 0.0,
                 "delta": 0.0
             }
 
-        # 5. HITL Safety Check: Low Confidence
-        if confidence_score < 85:
-            print(f"[Safety] Low confidence score: {confidence_score}%")
-            supabase.table("audit_logs").insert({
-                "vendor_name": vendor_name,
-                "extracted_amount": extracted_amount,
-                "contract_limit": 0.0,
-                "delta": 0.0,
-                "status": "review_required"
-            }).execute()
-            return {
-                "status": "review_required",
-                "reason": f"Low AI Confidence ({confidence_score}%). Image may be blurry or text is unclear.",
-                "vendor": vendor_name,
-                "extracted_amount": extracted_amount,
-                "currency": currency,
-                "confidence_score": confidence_score,
-                "contract_limit": 0.0,
-                "delta": 0.0
-            }
-
-        # 6. HITL Safety Check: Currency Mismatch
-        if currency not in VALID_USD_CURRENCIES:
-            print(f"[Safety] Currency mismatch: {currency}")
-            supabase.table("audit_logs").insert({
-                "vendor_name": vendor_name,
-                "extracted_amount": extracted_amount,
-                "contract_limit": 0.0,
-                "delta": 0.0,
-                "status": "review_required"
-            }).execute()
-            return {
-                "status": "review_required",
-                "reason": f"Currency Mismatch. Invoice is in {currency}, but contracts are in USD.",
-                "vendor": vendor_name,
-                "extracted_amount": extracted_amount,
-                "currency": currency,
-                "confidence_score": confidence_score,
-                "contract_limit": 0.0,
-                "delta": 0.0
-            }
-
-        # 7. Query Database
+        # 5. Query Database FIRST (needed for deterministic check)
         print(f"[Database] Checking contract for {vendor_name}...")
         db_response = supabase.table("vendor_contracts").select("*").eq("vendor_name", vendor_name).execute()
         records = db_response.data
@@ -194,34 +185,64 @@ async def audit_invoice(file: UploadFile = File(...)):
                 "vendor": vendor_name,
                 "extracted_amount": extracted_amount,
                 "currency": currency,
-                "confidence_score": confidence_score,
                 "contract_limit": 0.0,
                 "delta": 0.0
             }
 
-        # 8. Consensus & Logic
-        contract_limit = float(records[0]["max_allowed_amount"])
-        delta = extracted_amount - contract_limit
-        is_overcharged = delta > 0
+        # 6. DETERMINISTIC SAFETY CHECK (replaces LLM confidence check)
+        contract_record = records[0]
+        contract_limit = float(contract_record["max_allowed_amount"])
 
-        # 9. Log to audit_logs table
-        print(f"[Database] Logging audit to audit_logs...")
+        extracted_data = {
+            "vendor_name": vendor_name,
+            "amount": extracted_amount,
+            "currency": currency
+        }
+        contract_data = {
+            "vendor_name": contract_record["vendor_name"],
+            "max_allowed_amount": contract_limit
+        }
+
+        is_safe, failure_reason = deterministic_safety_check(extracted_data, contract_data)
+
+        if not is_safe:
+            print(f"[Safety] Deterministic check failed: {failure_reason}")
+            supabase.table("audit_logs").insert({
+                "vendor_name": vendor_name,
+                "extracted_amount": extracted_amount,
+                "contract_limit": contract_limit,
+                "delta": extracted_amount - contract_limit,
+                "status": "review_required"
+            }).execute()
+            return {
+                "status": "review_required",
+                "reason": failure_reason,
+                "vendor": vendor_name,
+                "extracted_amount": extracted_amount,
+                "currency": currency,
+                "contract_limit": contract_limit,
+                "delta": round(extracted_amount - contract_limit, 2)
+            }
+
+        # 7. All checks passed - Invoice is within limits
+        delta = extracted_amount - contract_limit
+
+        print(f"[Database] Logging approved audit to audit_logs...")
         supabase.table("audit_logs").insert({
             "vendor_name": vendor_name,
             "extracted_amount": extracted_amount,
             "contract_limit": contract_limit,
             "delta": delta,
-            "status": "approved" if not is_overcharged else "overcharged"
+            "status": "approved"
         }).execute()
 
         return {
             "status": "success",
-            "discrepancy_found": is_overcharged,
-            "message": "Audit complete.",
+            "discrepancy_found": False,
+            "message": "Audit complete. All deterministic safety checks passed.",
             "vendor": vendor_name,
             "extracted_amount": extracted_amount,
             "currency": currency,
-            "confidence_score": confidence_score,
             "contract_limit": contract_limit,
             "delta": round(delta, 2)
         }
@@ -229,6 +250,7 @@ async def audit_invoice(file: UploadFile = File(...)):
     except Exception as e:
         print(f"[Error] {str(e)}")
         return {"status": "error", "message": str(e)}
+
 
 if __name__ == "__main__":
     uvicorn.run(app, host="127.0.0.1", port=8000)

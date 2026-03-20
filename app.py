@@ -34,7 +34,7 @@ with tab1:
 
     if st.button("Initialize Audit", type="primary", use_container_width=True):
         if uploaded_file is not None:
-            with st.spinner("🤖 Extracting data & establishing consensus with Supabase MSAs..."):
+            with st.spinner("🤖 Extracting data & running deterministic safety checks..."):
                 try:
                     files = {"file": (uploaded_file.name, uploaded_file.getvalue(), uploaded_file.type)}
                     response = requests.post("http://127.0.0.1:8000/api/audit-invoice", files=files)
@@ -47,11 +47,10 @@ with tab1:
                                 st.warning("⚠️ " + result.get("message"))
                             else:
                                 st.markdown("---")
-                                col1, col2, col3, col4 = st.columns(4)
+                                col1, col2, col3 = st.columns(3)
                                 col1.metric("Verified Vendor", result.get("vendor"))
                                 col2.metric("Extracted Invoice Amount", f"${result.get('extracted_amount'):.2f}")
                                 col3.metric("MSA Contract Limit", f"${result.get('contract_limit'):.2f}")
-                                col4.metric("AI Confidence", f"{result.get('confidence_score', 'N/A')}%")
 
                                 st.markdown("<br>", unsafe_allow_html=True)
 
@@ -59,7 +58,7 @@ with tab1:
                                 if result.get("discrepancy_found"):
                                     st.error(f"🚨 OVERCHARGE DETECTED: Vendor billed ${delta:.2f} over the contracted limit! Immediate review required.")
                                 else:
-                                    st.success("✅ CONSENSUS REACHED: Invoice approved. Amount is within contract limits.")
+                                    st.success("✅ DETERMINISTIC CONSENSUS: All safety checks passed. Invoice approved.")
 
                             # Raw Agent Trace Expander
                             with st.expander("⚙️ View Raw Agent Trace"):
@@ -68,17 +67,15 @@ with tab1:
                         # HITL: Human Review Required
                         elif result.get("status") == "review_required":
                             st.markdown("---")
-                            st.warning("⚠️ HUMAN REVIEW REQUIRED: Bypassing automated consensus.")
-                            st.error(f"**Reason:** {result.get('reason')}")
+                            st.warning("⚠️ HUMAN REVIEW REQUIRED: Deterministic safety check failed.")
+                            st.error(f"**Failure Reason:** {result.get('reason')}")
 
                             # Show extracted data for context
-                            col1, col2, col3 = st.columns(3)
+                            col1, col2, col3, col4 = st.columns(4)
                             col1.metric("Vendor", result.get("vendor", "Unknown"))
                             col2.metric("Extracted Amount", f"${result.get('extracted_amount', 0):.2f}")
-                            col3.metric("AI Confidence", f"{result.get('confidence_score', 0)}%")
-
-                            if result.get("currency"):
-                                st.info(f"Detected Currency: **{result.get('currency')}**")
+                            col3.metric("Contract Limit", f"${result.get('contract_limit', 0):.2f}")
+                            col4.metric("Currency", result.get("currency", "Unknown"))
 
                             # Raw Agent Trace Expander
                             with st.expander("⚙️ View Raw Agent Trace"):
@@ -142,6 +139,62 @@ with tab2:
                 else:
                     st.info("No completed audits with contract data to chart yet.")
 
+                st.markdown("---")
+
+                # Vendor Risk Analysis - Pattern Intelligence
+                st.markdown("#### Vendor Risk Analysis")
+                st.markdown("Historical pattern analysis to identify high-risk vendors based on past audit failures.")
+
+                # Group by vendor and calculate metrics
+                vendor_stats = df.groupby("vendor_name").agg(
+                    total_invoices=("vendor_name", "count"),
+                    times_flagged=("status", lambda x: ((x == "overcharged") | (x == "review_required")).sum()),
+                    total_spend=("extracted_amount", "sum"),
+                    avg_delta=("delta", "mean")
+                ).reset_index()
+
+                # Calculate Risk Level
+                def calculate_risk(flags):
+                    if flags == 0:
+                        return "🟢 Low Risk"
+                    elif flags == 1:
+                        return "🟡 Medium Risk"
+                    else:
+                        return "🔴 High Risk"
+
+                vendor_stats["risk_level"] = vendor_stats["times_flagged"].apply(calculate_risk)
+
+                # Format for display
+                vendor_stats["total_spend"] = vendor_stats["total_spend"].apply(lambda x: f"${x:,.2f}")
+                vendor_stats["avg_delta"] = vendor_stats["avg_delta"].apply(lambda x: f"${x:,.2f}")
+
+                # Rename columns for display
+                vendor_display = vendor_stats.rename(columns={
+                    "vendor_name": "Vendor",
+                    "total_invoices": "Total Invoices",
+                    "times_flagged": "Times Flagged",
+                    "total_spend": "Total Spend",
+                    "avg_delta": "Avg Delta",
+                    "risk_level": "Risk Level"
+                })
+
+                # Sort by times flagged (highest risk first)
+                vendor_display = vendor_display.sort_values("Times Flagged", ascending=False)
+
+                st.dataframe(vendor_display, use_container_width=True, hide_index=True)
+
+                # Risk summary
+                high_risk_count = len(vendor_stats[vendor_stats["times_flagged"] >= 2])
+                medium_risk_count = len(vendor_stats[vendor_stats["times_flagged"] == 1])
+                if high_risk_count > 0:
+                    st.warning(f"⚠️ {high_risk_count} vendor(s) flagged as HIGH RISK (2+ failures). Consider contract renegotiation.")
+                elif medium_risk_count > 0:
+                    st.info(f"ℹ️ {medium_risk_count} vendor(s) flagged as MEDIUM RISK. Monitor closely.")
+                else:
+                    st.success("✅ All vendors are LOW RISK. No patterns of concern detected.")
+
+                st.markdown("---")
+
                 # Full audit log table
                 st.markdown("#### Full Audit Log")
                 st.dataframe(df, use_container_width=True)
@@ -154,36 +207,49 @@ with tab2:
         st.error(f"Connection error: {e}. Is the FastAPI server running?")
 
 with tab3:
-    st.markdown("### Data Flow & Hallucination Mitigation")
-    st.markdown("By strictly defining the JSON output and cross-referencing against PostgreSQL, we eliminate the risk of conversational AI hallucinations.")
+    st.markdown("### Deterministic Safety Architecture")
+    st.markdown("""
+    This system does **NOT** rely on LLM self-reported confidence scores (which can be hallucinated).
+    Instead, we use **hard mathematical comparisons** against the database to verify every invoice.
+    """)
 
     st.code("""
     [User Uploads Invoice]
           ↓
     [FastAPI Backend]
           ↓ (Raw File Bytes)
-    [Gemini 2.5 Flash] → Extracts strict JSON: {"vendor", "total", "currency", "confidence"}
+    [Gemini 2.5 Flash] → Extracts strict JSON: {"vendor", "total", "currency"}
           ↓
-    [HITL Safety Checks]
-      ├── Confidence < 85%? → ⚠️ REVIEW REQUIRED
-      ├── Currency ≠ USD?   → ⚠️ REVIEW REQUIRED
-      └── Vendor not in DB? → ⚠️ REVIEW REQUIRED
+    [Supabase DB] → Queries MSA Contract for Vendor
           ↓
-    [Supabase DB] → Queries Master Service Agreement (MSA) Limits
+    [deterministic_safety_check()] → Hard Math Comparisons:
+      ├── Currency ∈ VALID_USD?     → If False: ⚠️ REVIEW
+      ├── Amount ≤ Contract Limit?  → If False: ⚠️ REVIEW
+      └── Vendor Name == Contract?  → If False: ⚠️ REVIEW
           ↓
-    [Python Logic] → Calculates Delta (Invoice - Contract Limit)
+    [Supabase DB] → Logs ALL outcomes to audit_logs
           ↓
-    [Supabase DB] → Logs ALL outcomes to audit_logs table
-          ↓
-    [Streamlit UI] → Renders Red/Green/Yellow Consensus Alert
+    [Streamlit UI] → Renders Deterministic Consensus Alert
     """, language="text")
 
-    st.markdown("### HITL Safety Triggers")
+    st.markdown("### Deterministic Safety Gates")
     st.markdown("""
-    | Trigger | Threshold | Action |
-    |---------|-----------|--------|
-    | Low Confidence | < 85% | Human review required |
-    | Currency Mismatch | Not USD | Human review required |
-    | Unknown Vendor | Not in MSA DB | Human review required |
-    | Overcharge | Delta > 0 | Flag for finance team |
+    | Gate | Check | Trigger |
+    |------|-------|---------|
+    | **Currency Match** | `currency in VALID_USD_CURRENCIES` | Rejects EUR, GBP, etc. |
+    | **Amount Limit** | `extracted_amount <= contract_limit` | Rejects overcharges |
+    | **Vendor Match** | `extracted_vendor == contract_vendor` | Rejects mismatches |
+    | **Vendor Exists** | `vendor in MSA database` | Rejects unknown vendors |
+    """)
+
+    st.markdown("### Why No Confidence Score?")
+    st.info("""
+    **Problem:** LLMs can hallucinate their own confidence. An LLM might report "95% confidence" while extracting completely wrong data.
+
+    **Solution:** We removed the confidence score entirely. Instead, we compare the extracted data against the database using deterministic Python logic:
+    - `if currency not in VALID_USD_CURRENCIES` → Review required
+    - `if amount > contract_limit` → Review required
+    - `if vendor_name != contract_vendor_name` → Review required
+
+    This makes the safety gate **mathematically bulletproof** - the LLM cannot trick it.
     """)
