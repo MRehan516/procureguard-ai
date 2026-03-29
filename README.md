@@ -123,7 +123,7 @@ patterns, giving CFOs actionable intelligence for contract renegotiations.
 
 ---
 
-## Setup
+ ## Setup
 
 1. Clone the repository
    ```bash
@@ -131,9 +131,10 @@ patterns, giving CFOs actionable intelligence for contract renegotiations.
    cd procureguard-ai
 Install dependencies
 pip install -r requirements.txt
-Configure environment variables
-cp .env.example .env
-# Add: GEMINI_API_KEY, SUPABASE_URL, SUPABASE_KEY
+Configure environment — create a .env file with these three keys:
+GEMINI_API_KEY
+SUPABASE_URL
+SUPABASE_KEY
 Run backend
 python main.py
 Run frontend
